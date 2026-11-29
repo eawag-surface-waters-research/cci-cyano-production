@@ -13,7 +13,8 @@ Checks on each file:
   - opens, and every chunk of every variable can be read (detects truncation)
   - expected variables, attributes, and lat/lon matching the lake window on the image grid
   - time strictly increasing, no duplicates, no more timesteps than image files
-  - data is -9999 or finite and < 1e7; QA flags are in 0..3; QA is 3 wherever data is -9999
+  - data is -9999 or finite and < 1e7; QA is 3 wherever data is -9999
+    (QA values above 3 are real bit flags in the source data, so they are not checked)
   - every timestep has at least one valid pixel
   - `summary` equals the recomputed count of valid values per pixel
   - optionally (--verify-source N): for N random image files, re-reads the lake from
@@ -89,21 +90,18 @@ def check_lake(lake_id, window, params, n_files, source_samples):
             # Read all data block by block: catches truncated/corrupt chunks
             count = np.zeros(summary.shape, dtype=np.int64)
             empty_steps = 0
-            bad_values = bad_qa = qa_mismatch = 0
+            bad_values = qa_mismatch = 0
             for s in range(0, n_time, TIME_BLOCK):
                 d = nc[var][s:s + TIME_BLOCK]
                 q = nc[qa][s:s + TIME_BLOCK]
                 fill = d == -9999
                 valid = ~fill
                 bad_values += int(np.sum(valid & ~(np.isfinite(d) & (d < 1e7))))
-                bad_qa += int(np.sum((q < 0) | (q > 3)))
                 qa_mismatch += int(np.sum(fill & (q != 3)))
                 count += valid.sum(axis=0)
                 empty_steps += int(np.sum(~valid.reshape(valid.shape[0], -1).any(axis=1)))
             if bad_values:
                 problems.append(f"{bad_values} invalid data values")
-            if bad_qa:
-                problems.append(f"{bad_qa} QA values outside 0..3")
             if qa_mismatch:
                 problems.append(f"{qa_mismatch} fill pixels without QA=3")
             if empty_steps:
