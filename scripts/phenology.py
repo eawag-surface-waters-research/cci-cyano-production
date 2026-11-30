@@ -250,6 +250,13 @@ def phenology(lake, p, threads=1, batch_size=100):
         _VAR_DATA = np.array(nc.variables[p["variable"]])
         _QA_DATA = np.array(nc.variables[p["qa"]]) if p["qa_filter"] else None
 
+    if len(t) == 0 or len(valid_coords) == 0:
+        logging.info(f"No valid data for {lake['id']} (timesteps={len(t)}, valid pixels={len(valid_coords)}), skipping")
+        _VAR_DATA = None
+        _QA_DATA = None
+        shutil.rmtree(checkpoint_dir, ignore_errors=True)
+        return
+
     smooth_x_axis = np.arange(t.min(), t.max() + 1, 1)
 
     coord_list = [(int(x), int(y)) for x, y in valid_coords]

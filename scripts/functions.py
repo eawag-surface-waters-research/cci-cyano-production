@@ -97,12 +97,14 @@ def set_logging(save):
     if save:
         filename = datetime.now().strftime("%Y%m%d_%H%M%S") + ".log"
         repo = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        os.makedirs(os.path.join(repo, "logs"), exist_ok=True)
+        log_path = os.path.join(repo, "logs", filename)
         logging.basicConfig(
-            filename=os.path.join(repo, "logs", filename),
-            filemode='a',
             format='%(asctime)s - %(levelname)s - %(message)s',
-            level=logging.INFO
+            level=logging.INFO,
+            handlers=[logging.FileHandler(log_path, mode='a'), logging.StreamHandler()]
         )
+        logging.info(f"Writing logs to {log_path}")
     else:
         logging.basicConfig(
             format='%(asctime)s - %(levelname)s - %(message)s',

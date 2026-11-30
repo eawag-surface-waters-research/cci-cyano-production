@@ -50,11 +50,14 @@ Setting `OPENBLAS_NUM_THREADS=1` and `OMP_NUM_THREADS=1` avoids thread oversubsc
 | `-t` | `--threads` | Number of parallel worker threads | `1` |
 | `-p` | `--parallel` | Parallelise over `lakes` or `pixels` | `lake` |
 | `-b` | `--batch-size` | Pixels per batch for phenology I/O | `100` |
+| `-e` | `--extract-mode` | `lake` (one lake at a time) or `grouped` (each image file opened once per group of lakes) | `lake` |
+| `-g` | `--group-size` | Lakes per group in `grouped` extract mode | `50` |
 
 ### Parallelisation modes
 
 - **`-p pixels`** (recommended for large lakes): processes each lake serially but parallelises pixel batches within a lake using `ProcessPoolExecutor`. Workers inherit the in-memory data array via fork copy-on-write, avoiding redundant I/O.
 - **`-p lakes`**: processes lakes in parallel, each lake on a single thread. Better for datasets with many small lakes.
+- **`-e grouped`** (extraction only, recommended for many small lakes): lakes are sorted spatially and split into groups of `-g` lakes; each worker opens every image file once and slices all lakes in its group from it, instead of re-opening every file for every lake. `-t` is the number of groups run in parallel and `-p` is ignored for extraction. Output is identical to the default mode. If interrupted, unfinished groups are redone on the next run.
 
 ### Example commands
 
