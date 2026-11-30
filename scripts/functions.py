@@ -1,11 +1,13 @@
 import os
 import sys
 import logging
+import traceback
 import netCDF4
 import numpy as np
 from csaps import csaps
 from scipy.signal import find_peaks
 from datetime import datetime, timezone
+from concurrent.futures import ProcessPoolExecutor, as_completed
 import warnings
 from scipy.sparse import SparseEfficiencyWarning
 
@@ -785,3 +787,47 @@ def extract_phenology_metrics(x_pks, y_pks, x_trgs, y_trgs,
         'data_gap_end_days': gap_end_days,
         'smooth_qa_data': smooth_qa_data
     }
+
+
+def _safe_run(func, lake, *args, **kwargs):
+    """Run func for one lake, returning (lake_id, error) instead of raising."""
+    try:
+        func(lake, *args, **kwargs)
+        return lake["id"], None
+    except Exception as e:
+        logging.error(f"Lake {lake['id']} failed in {func.__name__}: {e}\n{traceback.format_exc()}")
+        return lake["id"], f"{type(e).__name__}: {e}"
+
+
+def run_step(func, lakes, step_args, step_kwargs, threads, parallel):
+    """Run func over all lakes, continuing past failures. Returns list of (lake_id, error)."""
+    failures = []
+    if parallel == "pixels" or threads == 1:
+        for lake in lakes:
+            lake_id, err = _safe_run(func, lake, *step_args, **step_kwargs)
+            if err:
+                failures.append((lake_id, err))
+    else:
+        with ProcessPoolExecutor(max_workers=threads) as executor:
+            futures = [executor.submit(_safe_run, func, lake, *step_args, **step_kwargs) for lake in lakes]
+            for future in as_completed(futures):
+                try:
+                    lake_id, err = future.result()
+                except Exception as e:  # e.g. worker killed by OOM
+                    lake_id, err = "unknown", f"{type(e).__name__}: {e}"
+                    logging.error(f"Worker process failed: {err}")
+                if err:
+                    failures.append((lake_id, err))
+    return failures
+
+
+def write_failures(step, variable, failures):
+    if not failures:
+        logging.info(f"{step}: all lakes completed without errors")
+        return
+    os.makedirs("logs", exist_ok=True)
+    path = os.path.join("logs", f"failed_lakes_{step}_{variable}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt")
+    with open(path, "w") as f:
+        for lake_id, err in failures:
+            f.write(f"{lake_id}\t{err}\n")
+    logging.warning(f"{step}: {len(failures)} lakes failed, see {path}")
