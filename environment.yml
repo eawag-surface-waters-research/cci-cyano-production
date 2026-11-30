@@ -26,4 +26,7 @@ dependencies:
   - scipy
   - csaps
   - tqdm
+  - scikit-learn
+  - plotly
+  - colorcet
 prefix:

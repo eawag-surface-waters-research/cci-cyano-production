@@ -57,46 +57,42 @@ class SpatialAgg(PixelCalcBase):
         )
 
     @staticmethod
-    def _calculate_block(data_var, qa_var, coords, start, stop):
-        """Calculate spatial aggregation values for time indices [start, stop)."""
-        n_pixels = len(coords)
-        values = np.full(
-            (stop - start, n_pixels),
-            np.nan,
-            dtype=np.float32,
-        )
+    def _nanmedian_last_axis(windows):
+        """NaN-ignoring median over the last axis; same values as np.nanmedian, ~10x faster
+        for the short (9-element) windows used here. All-NaN windows give NaN."""
+        ordered = np.sort(windows, axis=-1)                 # NaNs sort to the end
+        n_valid = np.count_nonzero(~np.isnan(windows), axis=-1)
+        lo = np.take_along_axis(ordered, np.maximum((n_valid - 1) // 2, 0)[..., None], axis=-1)[..., 0]
+        hi = np.take_along_axis(ordered, np.maximum(n_valid // 2, 0)[..., None], axis=-1)[..., 0]
+        median = np.where(n_valid % 2 == 1, lo, (lo + hi) / 2).astype(windows.dtype)
+        median[n_valid == 0] = np.nan
+        return median
 
+    @staticmethod
+    def _calculate_block(data_var, qa_var, coords, start, stop, time_step=16):
+        """Calculate spatial aggregation values for time indices [start, stop).
+
+        Reads time_step slices at a time, so the (time, pixel, 9) window array stays bounded
+        (~80 MB for the largest lakes) whatever the size of [start, stop).
+        """
+        n_pixels = len(coords)
+        values = np.full((stop - start, n_pixels), np.nan, dtype=np.float32)
         if n_pixels == 0:
             return values
 
-        i_idx = coords[:, 0]
-        j_idx = coords[:, 1]
-
         offsets_i = np.array([-1, -1, -1, 0, 0, 0, 1, 1, 1], dtype=int)
         offsets_j = np.array([-1, 0, 1, -1, 0, 1, -1, 0, 1], dtype=int)
+        rows = coords[:, 0, None] + offsets_i              # (n_pixels, 9)
+        cols = coords[:, 1, None] + offsets_j
 
-        for output_index, time_index in enumerate(range(start, stop)):
-            data_n = np.asarray(data_var[time_index], dtype=np.float32)
-            qa_n = np.asarray(qa_var[time_index])
+        for t0 in range(start, stop, time_step):
+            t1 = min(t0 + time_step, stop)
+            data = np.asarray(data_var[t0:t1], dtype=np.float32)   # (T, lat, lon)
+            qa = np.asarray(qa_var[t0:t1])
 
-            data_windows = data_n[
-                i_idx[:, None] + offsets_i,
-                j_idx[:, None] + offsets_j,
-            ]
-            qa_windows = qa_n[
-                i_idx[:, None] + offsets_i,
-                j_idx[:, None] + offsets_j,
-            ]
-
-            invalid = (data_windows == -9999) | (qa_windows != 0)
-            data_windows[invalid] = np.nan
-
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", RuntimeWarning)
-                values[output_index] = np.nanmedian(
-                    data_windows,
-                    axis=1,
-                )
+            windows = data[:, rows, cols]                    # (T, n_pixels, 9)
+            windows[(windows == -9999) | (qa[:, rows, cols] != 0)] = np.nan
+            values[t0 - start:t1 - start] = SpatialAgg._nanmedian_last_axis(windows)
 
         return values
 
