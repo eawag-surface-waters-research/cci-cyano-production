@@ -4,60 +4,14 @@ import json
 import glob
 import argparse
 import logging
-import traceback
 from pathlib import Path
 from datetime import datetime, timezone
 import geopandas as gpd
-from concurrent.futures import ProcessPoolExecutor, as_completed
 
-from functions import set_logging, verify_arg_file, parse_args, save_maps, save_pixel_plots, create_summary, save_comparison_plots, save_timing_plots, write_provenance, sanitize_filename
+from functions import set_logging, verify_arg_file, parse_args, save_maps, save_pixel_plots, create_summary, save_comparison_plots, save_timing_plots, write_provenance, sanitize_filename, run_step, write_failures
 from extract import extract, extract_many
 from phenology import phenology
 from postprocess import postprocess
-
-
-def _safe_run(func, lake, *args, **kwargs):
-    """Run func for one lake, returning (lake_id, error) instead of raising."""
-    try:
-        func(lake, *args, **kwargs)
-        return lake["id"], None
-    except Exception as e:
-        logging.error(f"Lake {lake['id']} failed in {func.__name__}: {e}\n{traceback.format_exc()}")
-        return lake["id"], f"{type(e).__name__}: {e}"
-
-
-def _run_step(func, lakes, step_args, step_kwargs, threads, parallel):
-    """Run func over all lakes, continuing past failures. Returns list of (lake_id, error)."""
-    failures = []
-    if parallel == "pixels" or threads == 1:
-        for lake in lakes:
-            lake_id, err = _safe_run(func, lake, *step_args, **step_kwargs)
-            if err:
-                failures.append((lake_id, err))
-    else:
-        with ProcessPoolExecutor(max_workers=threads) as executor:
-            futures = [executor.submit(_safe_run, func, lake, *step_args, **step_kwargs) for lake in lakes]
-            for future in as_completed(futures):
-                try:
-                    lake_id, err = future.result()
-                except Exception as e:  # e.g. worker killed by OOM
-                    lake_id, err = "unknown", f"{type(e).__name__}: {e}"
-                    logging.error(f"Worker process failed: {err}")
-                if err:
-                    failures.append((lake_id, err))
-    return failures
-
-
-def _write_failures(step, variable, failures):
-    if not failures:
-        logging.info(f"{step}: all lakes completed without errors")
-        return
-    os.makedirs("logs", exist_ok=True)
-    path = os.path.join("logs", f"failed_lakes_{step}_{variable}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt")
-    with open(path, "w") as f:
-        for lake_id, err in failures:
-            f.write(f"{lake_id}\t{err}\n")
-    logging.warning(f"{step}: {len(failures)} lakes failed, see {path}")
 
 
 def main(args, log=False, threads=1, parallel="lakes", batch_size=100, extract_mode="lake", group_size=50,
@@ -93,8 +47,8 @@ def main(args, log=False, threads=1, parallel="lakes", batch_size=100, extract_m
         if extract_mode == "grouped":
             failures = extract_many(lakes, args, files, threads=threads, group_size=group_size)
         else:
-            failures = _run_step(extract, lakes, (args, files), {"threads": lake_threads}, threads, parallel)
-        _write_failures("extract", args["variable"], failures)
+            failures = run_step(extract, lakes, (args, files), {"threads": lake_threads}, threads, parallel)
+        write_failures("extract", args["variable"], failures)
         if args["provenance"]:
             write_provenance(args["out_folder"], "extract", args, args_file=args_file,
                              extra={"lakes": lake_ids, "threads": threads, "parallel": parallel,
@@ -104,9 +58,9 @@ def main(args, log=False, threads=1, parallel="lakes", batch_size=100, extract_m
 
     if args["phenology"]:
         logging.info("Calculating pixelwise phenology metrics")
-        failures = _run_step(phenology, lakes, (args,), {"threads": lake_threads, "batch_size": batch_size},
+        failures = run_step(phenology, lakes, (args,), {"threads": lake_threads, "batch_size": batch_size},
                              threads, parallel)
-        _write_failures("phenology", args["variable"], failures)
+        write_failures("phenology", args["variable"], failures)
         if args["provenance"]:
             write_provenance(args["out_folder"], "phenology", args, args_file=args_file,
                              extra={"lakes": lake_ids, "threads": threads,
@@ -116,9 +70,9 @@ def main(args, log=False, threads=1, parallel="lakes", batch_size=100, extract_m
 
     if args["postprocess"]:
         logging.info("Postprocessing fit metrics and bloom probabilities.")
-        failures = _run_step(postprocess, lakes, (args,), {"threads": lake_threads, "batch_size": batch_size},
+        failures = run_step(postprocess, lakes, (args,), {"threads": lake_threads, "batch_size": batch_size},
                              threads, parallel)
-        _write_failures("postprocess", args["variable"], failures)
+        write_failures("postprocess", args["variable"], failures)
         if args["provenance"]:
             write_provenance(args["out_folder"], "postprocess", args, args_file=args_file,
                              extra={"lakes": lake_ids, "threads": threads,
