@@ -4,12 +4,14 @@ import sys
 import json
 import subprocess
 import logging
+import traceback
 import netCDF4
 import numpy as np
 from pathlib import Path
 from csaps import csaps
 from scipy.signal import find_peaks
 from datetime import datetime, timezone
+from concurrent.futures import ProcessPoolExecutor, as_completed
 import warnings
 import multiprocessing
 from scipy.sparse import SparseEfficiencyWarning
@@ -97,12 +99,14 @@ def set_logging(save):
     if save:
         filename = datetime.now().strftime("%Y%m%d_%H%M%S") + ".log"
         repo = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        os.makedirs(os.path.join(repo, "logs"), exist_ok=True)
+        log_path = os.path.join(repo, "logs", filename)
         logging.basicConfig(
-            filename=os.path.join(repo, "logs", filename),
-            filemode='a',
             format='%(asctime)s - %(levelname)s - %(message)s',
-            level=logging.INFO
+            level=logging.INFO,
+            handlers=[logging.FileHandler(log_path, mode='a'), logging.StreamHandler()]
         )
+        logging.info(f"Writing logs to {log_path}")
     else:
         logging.basicConfig(
             format='%(asctime)s - %(levelname)s - %(message)s',
@@ -2582,3 +2586,46 @@ def yearDOY_to_DOY(df, col_list):
         df[f"{col}_DOY"] = (df[col] % 1 * 1000).round().astype(int)
     return df
 
+
+def _safe_run(func, lake, *args, **kwargs):
+    """Run func for one lake, returning (lake_id, error) instead of raising."""
+    try:
+        func(lake, *args, **kwargs)
+        return lake["id"], None
+    except Exception as e:
+        logging.error(f"Lake {lake['id']} failed in {func.__name__}: {e}\n{traceback.format_exc()}")
+        return lake["id"], f"{type(e).__name__}: {e}"
+
+
+def run_step(func, lakes, step_args, step_kwargs, threads, parallel):
+    """Run func over all lakes, continuing past failures. Returns list of (lake_id, error)."""
+    failures = []
+    if parallel == "pixels" or threads == 1:
+        for lake in lakes:
+            lake_id, err = _safe_run(func, lake, *step_args, **step_kwargs)
+            if err:
+                failures.append((lake_id, err))
+    else:
+        with ProcessPoolExecutor(max_workers=threads) as executor:
+            futures = [executor.submit(_safe_run, func, lake, *step_args, **step_kwargs) for lake in lakes]
+            for future in as_completed(futures):
+                try:
+                    lake_id, err = future.result()
+                except Exception as e:  # e.g. worker killed by OOM
+                    lake_id, err = "unknown", f"{type(e).__name__}: {e}"
+                    logging.error(f"Worker process failed: {err}")
+                if err:
+                    failures.append((lake_id, err))
+    return failures
+
+
+def write_failures(step, variable, failures):
+    if not failures:
+        logging.info(f"{step}: all lakes completed without errors")
+        return
+    os.makedirs("logs", exist_ok=True)
+    path = os.path.join("logs", f"failed_lakes_{step}_{variable}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt")
+    with open(path, "w") as f:
+        for lake_id, err in failures:
+            f.write(f"{lake_id}\t{err}\n")
+    logging.warning(f"{step}: {len(failures)} lakes failed, see {path}")
