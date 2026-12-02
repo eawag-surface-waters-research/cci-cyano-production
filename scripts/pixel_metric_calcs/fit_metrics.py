@@ -3,19 +3,13 @@ from pathlib import Path
 import sys
 sys.path.append(os.path.abspath('../'))
 sys.path.append(os.path.abspath('./scripts/'))
-import logging
 import netCDF4
 import numpy as np
-import pandas as pd
-import datetime
 import multiprocessing
-from functools import partial
-from shapely.geometry import Point
 from scipy.stats import pearsonr
 from sklearn.metrics import mean_squared_error, r2_score
 from csaps import csaps
 import warnings
-from contextlib import contextmanager
 import functions as f
 from pixel_metric_calcs.base import PixelCalcBase
 
@@ -29,33 +23,15 @@ METRICS = [
     "correlation",
 ]
 
-def _calculate_pixel_metrics(coord):
+
+def _pixel_metrics(values_m, time_m, smoothing, coord):
+    """Refit the smoothing spline for one pixel's valid observations and score the fit."""
     i, j = coord
-
-    smoothing_all = _GLOBALS["smoothing_all"]
-    values_all = _GLOBALS["values_all"]
-    qa_all = _GLOBALS["qa_all"]
-    t_all = _GLOBALS["t_all"]
-    years_all = _GLOBALS["years_all"]
-    year_mask = _GLOBALS["year_mask"]
-
-    smoothing = float(smoothing_all[i, j])
-
-    values = values_all[:, i, j]
-    qa_values = qa_all[:, i, j]
-
-    mask = (
-        (values != -9999)
-        & (qa_values == 0)
-        & year_mask
-    )
-
-    values_m = values[mask]
-    time_m = t_all[mask]
+    smoothing = float(smoothing)
 
     if not np.isfinite(smoothing):
         warnings.warn(f"Check data for lat, lon indices:{(i, j)}, perhaps smoothing parameter is nan or duplicates in time axis.")
-    
+
     results = {
         "values_per_pixel": np.nan,
         "r2": np.nan,
@@ -67,7 +43,7 @@ def _calculate_pixel_metrics(coord):
     results["values_per_pixel"] = len(values_m)
 
     if len(values_m) < 2:
-        return (i, j), results
+        return results
 
     try:
         y_pred = csaps(
@@ -78,7 +54,7 @@ def _calculate_pixel_metrics(coord):
         )
     except Exception as e:
         warnings.warn(f"csaps failed at {(i,j)}: {e}")
-        return (i, j), results
+        return results
 
     valid = (
         np.isfinite(values_m)
@@ -86,87 +62,42 @@ def _calculate_pixel_metrics(coord):
     )
 
     if valid.sum() < 2:
-        return (i, j), results
+        return results
 
     y_true = values_m[valid]
     y_pred = y_pred[valid]
 
-    results["r2"] = r2_score(
-        y_true,
-        y_pred,
-    )
-
-    results["MAD"] = np.median(
-        np.abs(y_true - y_pred)
-    )
-
-    results["RMSE"] = np.sqrt(
-        mean_squared_error(
-            y_true,
-            y_pred,
-        )
-    )
+    results["r2"] = r2_score(y_true, y_pred)
+    results["MAD"] = np.median(np.abs(y_true - y_pred))
+    results["RMSE"] = np.sqrt(mean_squared_error(y_true, y_pred))
 
     try:
-        results["correlation"], _ = pearsonr(
-            y_true,
-            y_pred,
-        )
+        results["correlation"], _ = pearsonr(y_true, y_pred)
     except Exception:
         pass
 
-    return (i, j), results
+    return results
 
-def _init_worker(p_path, e_path, start_year = 0, end_year = 9999):
-    """Initialise per-process globals for multiprocessing metric computation.
 
-    Called once per worker process by multiprocessing.Pool. Loads the parameter
-    and extract NetCDF datasets into module-level _GLOBALS so they are reused
-    across all pixel-level calls within the same worker.
-
-    Parameters
-    ----------
-    p_path : str
-        Path to the phenology parameter NetCDF file.
-    e_path : str
-        Path to the extract NetCDF file containing satellite observations.
-    """
-    nc_p = netCDF4.Dataset(p_path)
-    nc_e = netCDF4.Dataset(e_path)
-
-    variable = getattr(nc_e, "variable")
-    qa_name = getattr(nc_e, "qa")
-
-    time_raw = nc_e.variables["time"][:]
-    t_all = f.unix_to_datenum(time_raw)
-
-    # Convert once, not per pixel
-    time_dt = np.array(f.datenum_to_datetime(t_all))
-    years_all = np.array([d.year for d in time_dt])
-    year_mask = (
-        (years_all >= start_year)
-        & (years_all <= end_year)
-    )
-
-    smoothing_all = np.asarray(nc_p.variables["smoothing_parameter"][:])
-    values_all = np.asarray(nc_e.variables[variable][:])
-    qa_all = np.asarray(nc_e.variables[qa_name][:])
-
-    lats = nc_e.variables["lat"][:]
-    lons = nc_e.variables["lon"][:]
-
-    _GLOBALS["nc_p"] = nc_p
-    _GLOBALS["nc_e"] = nc_e
-    _GLOBALS["variable"] = getattr(nc_e, "variable")
-    _GLOBALS["qa"] = getattr(nc_e, "qa")
+def _init_worker(t_all):
+    """Per-process initialiser: only the (small) time axis is shared; pixel data arrives in batches."""
     _GLOBALS["t_all"] = t_all
-    _GLOBALS["years_all"] = years_all
-    _GLOBALS["year_mask"] = year_mask
-    _GLOBALS["smoothing_all"] = smoothing_all
-    _GLOBALS["values_all"] = values_all
-    _GLOBALS["qa_all"] = qa_all
-    _GLOBALS["lats"] = lats
-    _GLOBALS["lons"] = lons
+
+
+def _metrics_batch(batch):
+    """Compute metrics for a batch of pixels given in packed (CSR) form.
+
+    batch = (values, time_idx, offsets, smoothing, coords): pixel k's valid observations are
+    values[offsets[k]:offsets[k+1]] at time indices time_idx[offsets[k]:offsets[k+1]].
+    """
+    values, time_idx, offsets, smoothing, coords = batch
+    t_all = _GLOBALS["t_all"]
+    return [
+        _pixel_metrics(values[offsets[k]:offsets[k + 1]], t_all[time_idx[offsets[k]:offsets[k + 1]]],
+                       smoothing[k], coords[k])
+        for k in range(len(smoothing))
+    ]
+
 
 class FitMetric(PixelCalcBase):
     def __init__(self, *args, **kwargs):
@@ -197,81 +128,102 @@ class FitMetric(PixelCalcBase):
             raise FileNotFoundError(f"Invalid extract data_path {self.e_path}")
         return self.p_path, self.e_path
 
+    def _load_valid_observations(self, coords, time_block=256):
+        """Gather each pixel's valid observations (value != -9999, QA == 0, year in window).
+
+        Reads the extract cube in blocks of time steps and keeps only valid observations of the
+        given pixels, packed per pixel in time order, so memory scales with the number of valid
+        observations rather than with the full (time, lat, lon) cube.
+
+        Returns t_all, values, time_idx, offsets (CSR layout, see _metrics_batch).
+        """
+        ii, jj = coords[:, 0], coords[:, 1]
+        with netCDF4.Dataset(self.e_path) as nc:
+            t_all = f.unix_to_datenum(nc.variables["time"][:])
+            years_all = np.array([d.year for d in f.datenum_to_datetime(t_all)])
+            year_mask = (years_all >= self.start_year) & (years_all <= self.end_year)
+
+            data_var = nc.variables[getattr(nc, "variable")]
+            qa_var = nc.variables[getattr(nc, "qa")]
+            data_var.set_auto_mask(False)
+            qa_var.set_auto_mask(False)
+
+            values, time_idx, pixel = [], [], []
+            for start in range(0, len(t_all), time_block):
+                stop = min(start + time_block, len(t_all))
+                v = np.asarray(data_var[start:stop])[:, ii, jj]
+                q = np.asarray(qa_var[start:stop])[:, ii, jj]
+                keep = (v != -9999) & (q == 0) & year_mask[start:stop, None]
+                t_loc, p = np.nonzero(keep)
+                values.append(v[t_loc, p])
+                time_idx.append((t_loc + start).astype(np.int32))
+                pixel.append(p.astype(np.int32))
+
+        pixel = np.concatenate(pixel) if pixel else np.empty(0, np.int32)
+        order = np.argsort(pixel, kind="stable")          # group by pixel, keeping time order
+        values = np.concatenate(values)[order] if values else np.empty(0, np.float32)
+        time_idx = np.concatenate(time_idx)[order] if time_idx else np.empty(0, np.int32)
+        offsets = np.concatenate([[0], np.cumsum(np.bincount(pixel, minlength=len(coords)))])
+        return t_all, values, time_idx, offsets
+
+    def _compute_metrics(self, coords, batch_size=500):
+        """Return a list of per-pixel metric dicts, in the order of coords."""
+        t_all, values, time_idx, offsets = self._load_valid_observations(coords)
+        with netCDF4.Dataset(self.p_path) as nc:
+            smoothing = np.ma.filled(nc.variables["smoothing_parameter"][:], np.nan)[coords[:, 0], coords[:, 1]]
+
+        def batches():
+            for a in range(0, len(coords), batch_size):
+                b = min(a + batch_size, len(coords))
+                lo, hi = offsets[a], offsets[b]
+                yield (values[lo:hi], time_idx[lo:hi], offsets[a:b + 1] - lo, smoothing[a:b], coords[a:b])
+
+        if self.n_workers == 1:
+            _init_worker(t_all)
+            return [r for batch in batches() for r in _metrics_batch(batch)]
+
+        with multiprocessing.Pool(self.n_workers, initializer=_init_worker, initargs=(t_all,)) as pool:
+            return [r for batch in pool.imap(_metrics_batch, batches()) for r in batch]
+
+    def _metric_grids(self, nlat, nlon):
+        """Run the metric calculation and return {metric: (nlat, nlon) float32 grid, -9999 = not computed}."""
+        coords = np.asarray(self.valid_coords, dtype=int).reshape(-1, 2)
+        results = self._compute_metrics(coords)
+        grids = {}
+        for metric in METRICS:
+            grid = np.full((nlat, nlon), -9999.0, dtype=np.float32)
+            grid[coords[:, 0], coords[:, 1]] = [r[metric] for r in results]
+            grids[metric] = grid
+        return grids
+
     def calculate(self):
-        """Compute one spline-fit metric or observation count for a single pixel.
-
-        Designed as a multiprocessing worker; reads all data from module-level
-        _GLOBALS populated by _init_worker. For 'values_per_pixel' only the valid
-        observation count is returned; for all other metrics the stored smoothing
-        parameter is used to refit the spline and the requested statistic is computed.
-
-        Parameters
-        ----------
-        coord : tuple of int
-            (i, j) grid index pair identifying the pixel.
-        start : int
-            First year of the evaluation window (0 = earliest available year).
-        end : int
-            Last year of the evaluation window (9999 = latest available year).
-        metrics_to_compute : list of str
-            Single-element list naming the metric. One of:
-            ['values_per_pixel'], ['r2'], ['MAD'], ['RMSE'], ['correlation'].
+        """Compute fit metrics for every valid pixel, kept in memory.
 
         Returns
         -------
-        tuple
-            ((i, j), metric_value) where metric_value is an int for
-            'values_per_pixel' and a float (or np.nan) for all others.
+        dict
+            {metric_name: {(i, j): value}} for metric_name in METRICS.
         """
-        with multiprocessing.Pool(
-            initializer=_init_worker,
-            initargs=(self.p_path, self.e_path,self.start_year,self.end_year),
-            processes=min(
-                10,
-                os.cpu_count() or 4,
-            ),
-        ) as pool:
-
-            self.metric_data = {
-                metric: {}
-                for metric in METRICS
-            }
-
-            for coord, metrics in pool.imap_unordered(
-                _calculate_pixel_metrics,
-                self.valid_coords,
-            ):
-                for metric_name, value in metrics.items():
-                    self.metric_data[metric_name][coord] = value
-
+        with netCDF4.Dataset(self.e_path) as src:
+            nlat, nlon = len(src.dimensions["lat"]), len(src.dimensions["lon"])
+        self.metric_grids = self._metric_grids(nlat, nlon)
+        self.metric_data = {
+            metric: {(int(i), int(j)): grid[i, j] for i, j in self.valid_coords}
+            for metric, grid in self.metric_grids.items()
+        }
         return self.metric_data
 
     def write_output(self):
 
-        if not hasattr(self, "metric_data"):
+        if not hasattr(self, "metric_grids"):
             raise ValueError(
                 "calculate() must be run first."
             )
 
         with netCDF4.Dataset(self.save_fp, "w") as ds:
-
-            lat, lon = self._create_output(ds)
-
+            self._create_output(ds)
             for metric in METRICS:
-
-                grid = np.full(
-                    (len(lat), len(lon)),
-                    -9999.0,
-                    dtype=np.float32,
-                )
-
-                for (i, j), value in (
-                    self.metric_data[metric]
-                    .items()
-                ):
-                    grid[i, j] = value
-
-                ds.variables[metric][:] = grid
+                ds.variables[metric][:] = self.metric_grids[metric]
 
     def read_cached_metric(self, metric_name):
         """Read one metric from a lake/window NetCDF cache."""
@@ -288,7 +240,7 @@ class FitMetric(PixelCalcBase):
 
         return {(int(i), int(j)): grid[i, j] for i, j in computed}
 
-    def _create_output(self, ds, block_size):
+    def _create_output(self, ds, block_size=1000):
 
         with netCDF4.Dataset(self.e_path) as src:
 
@@ -338,60 +290,28 @@ class FitMetric(PixelCalcBase):
         ds.end_year = self.end_year
 
         return lat, lon
-    
+
     def calculate_and_write_chunked(
         self,
         block_size=1000,
     ):
         """
-        Calculate all fit metrics and write directly to disk in pixel chunks.
+        Calculate all fit metrics and write them to disk.
+
+        The outputs are 2D (lat, lon) grids, so they are filled in memory and written once per
+        metric; per-pixel writes into the compressed variables cost ~0.5 ms each.
 
         Parameters
         ----------
         block_size : int, optional
-            Number of pixels processed per chunk.
+            NetCDF chunk size along lat and lon.
         """
 
         with netCDF4.Dataset(self.save_fp, "w") as ds:
-
-            self._create_output(ds,block_size = block_size)
-
-            with multiprocessing.Pool(
-                initializer=_init_worker,
-                initargs=(self.p_path, self.e_path, self.start_year,self.end_year),
-                processes=min(
-                    10,
-                    os.cpu_count() or 4,
-                ),
-            ) as pool:
-
-                for start in range(
-                    0,
-                    len(self.valid_coords),
-                    block_size,
-                ):
-
-                    stop = min(
-                        start + block_size,
-                        len(self.valid_coords),
-                    )
-
-                    coords = self.valid_coords[start:stop]
-
-                    results = pool.map(
-                        _calculate_pixel_metrics,
-                        coords,
-                    )
-
-                    for coord, metrics in results:
-
-                        i, j = coord
-
-                        for metric_name, value in metrics.items():
-
-                            ds.variables[
-                                metric_name
-                            ][i, j] = value
+            lat, lon = self._create_output(ds, block_size=block_size)
+            grids = self._metric_grids(len(lat), len(lon))
+            for metric in METRICS:
+                ds.variables[metric][:] = grids[metric]
 
         return self.save_fp
 
