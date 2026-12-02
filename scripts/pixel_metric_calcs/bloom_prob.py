@@ -363,7 +363,6 @@ class BloomProb(PixelCalcBase):
 
             ds.bloom_prob_threshold = float(self.bloom_prob_threshold)
         self.write_bloom_region_csv(region_df)
-        print('Used write_output for calcution. Bloom values should be saved.')
 
     def calculate_and_write_chunked(self, block_size=64):
         """Calculate the probability grid and write it.
